@@ -1,0 +1,197 @@
+import React, { useRef, useState, useEffect, useMemo } from "react";
+import { createRoot } from "react-dom/client";
+import { Canvas, useFrame } from "@react-three/fiber";
+import { OrbitControls, Stats } from "@react-three/drei";
+import FFT from "fft.js";
+import * as THREE from 'three';
+
+export default function App() {
+  const [audioFileName, setAudioFileName] = useState(null);
+  const [spectrogram, setSpectrogram] = useState(null);
+  const [rows, setRows] = useState(96);
+  const [cols, setCols] = useState(96);
+  const [maxHeight, setMaxHeight] = useState(30);
+  const [downsampleRate, setDownsampleRate] = useState(1);
+  const [animate, setAnimate] = useState(false);
+  const [rawSamplesInfo, setRawSamplesInfo] = useState("");
+
+  async function handleFile(e) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setAudioFileName(file.name);
+    setSpectrogram(null);
+    try {
+      const arrayBuffer = await file.arrayBuffer();
+      const audioCtx = new (window.OfflineAudioContext || window.webkitOfflineAudioContext)(1, 2, 44100);
+      const decoded = await audioCtx.decodeAudioData(arrayBuffer);
+      const channelData = mergeChannels(decoded);
+      setRawSamplesInfo(`channels: ${decoded.numberOfChannels}, samples: ${channelData.length}, sampleRate: ${decoded.sampleRate}`);
+      const spec = computeSpectrogram(channelData, decoded.sampleRate, rows, cols, downsampleRate);
+      setSpectrogram(spec);
+    } catch (err) {
+      console.error(err);
+      alert('Fout bij inladen of decoderen van audio: ' + (err?.message || err));
+    }
+  }
+
+  function mergeChannels(decoded) {
+    const nch = decoded.numberOfChannels;
+    if (nch === 1) return decoded.getChannelData(0).slice();
+    const len = decoded.length;
+    const out = new Float32Array(len);
+    for (let c = 0; c < nch; c++) {
+      const ch = decoded.getChannelData(c);
+      for (let i = 0; i < len; i++) out[i] += ch[i] / nch;
+    }
+    return out;
+  }
+
+  function computeSpectrogram(samples, sampleRate, rows, cols, downsample = 1) {
+    if (!samples || samples.length === 0) return [];
+    if (downsample > 1) {
+      const ds = new Float32Array(Math.floor(samples.length / downsample));
+      for (let i = 0; i < ds.length; i++) ds[i] = samples[i * downsample] || 0;
+      samples = ds;
+      sampleRate = Math.floor(sampleRate / downsample);
+    }
+
+    const winSize = Math.max(32, Math.floor(samples.length / rows));
+    const fftSize = nextPow2(winSize);
+    const f = new FFT(fftSize);
+    const out = [];
+    const re = new Array(fftSize).fill(0);
+    const im = new Array(fftSize).fill(0);
+
+    const win = new Float32Array(winSize);
+    for (let i = 0; i < winSize; i++) win[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (winSize - 1 || 1));
+
+    for (let r = 0; r < rows; r++) {
+      const start = Math.floor(r * (samples.length / rows));
+      const frame = new Float32Array(fftSize);
+      for (let i = 0; i < winSize; i++) {
+        const idx = start + i;
+        frame[i] = (idx < samples.length ? samples[idx] : 0) * win[i];
+      }
+      for (let i = 0; i < fftSize; i++) {
+        re[i] = frame[i] || 0;
+        im[i] = 0;
+      }
+      try {
+        f.transform(im, re);
+      } catch (err) {
+        console.warn('FFT error bij rij', r, err);
+        continue;
+      }
+
+      const mag = new Float32Array(fftSize / 2);
+      for (let k = 0; k < fftSize / 2; k++) mag[k] = Math.sqrt(re[k] * re[k] + im[k] * im[k]) || 0;
+
+      const rowBins = new Float32Array(cols);
+      for (let c = 0; c < cols; c++) {
+        const t = c / (cols - 1);
+        const idx = Math.floor((t * t) * (mag.length - 1));
+        rowBins[c] = mag[idx] || 0;
+      }
+
+      const mx = Math.max(...rowBins) || 1;
+      for (let c = 0; c < cols; c++) rowBins[c] /= mx;
+      out.push(Array.from(rowBins));
+    }
+
+    let globalMax = 0;
+    for (let r = 0; r < out.length; r++) for (let c = 0; c < out[r].length; c++) globalMax = Math.max(globalMax, out[r][c]);
+    if (globalMax > 0) for (let r = 0; r < out.length; r++) for (let c = 0; c < out[r].length; c++) out[r][c] /= globalMax;
+
+    return out;
+  }
+
+  function nextPow2(v) { let p = 1; while (p < v) p <<= 1; return p; }
+
+  function spectrogramToJSON(spec) {
+    if (!spec) return "";
+    return JSON.stringify(spec.map(r => r.map(v => Number(v.toFixed(5)))), null, 2);
+  }
+
+  return (
+    <div style={{ fontFamily: 'Inter, sans-serif', padding: 20 }}>
+      <h2>Audio → Landschap</h2>
+      <input type="file" accept="audio/*" onChange={handleFile} />
+      <p>{audioFileName || 'Geen bestand'}</p>
+      <textarea readOnly rows={10} style={{ width: '100%' }} value={spectrogramToJSON(spectrogram) || rawSamplesInfo} />
+      <Canvas style={{ height: 500, background: '#000' }}>
+        <ambientLight />
+        <OrbitControls />
+        <Scene spectrogram={spectrogram} rows={rows} cols={cols} maxHeight={maxHeight} animate={animate} />
+        <Stats />
+      </Canvas>
+    </div>
+  );
+}
+
+function Scene({ spectrogram, rows, cols, maxHeight, animate }) {
+  const meshRef = useRef();
+  const geometryRef = useRef();
+
+  const base = useMemo(() => {
+    const width = Math.max(1, cols);
+    const height = Math.max(1, rows);
+    const positions = new Float32Array(width * height * 3);
+    const indices = [];
+    let p = 0;
+    for (let j = 0; j < height; j++) {
+      for (let i = 0; i < width; i++) {
+        positions[p++] = i - width / 2;
+        positions[p++] = 0;
+        positions[p++] = j - height / 2;
+      }
+    }
+    for (let j = 0; j < height - 1; j++) {
+      for (let i = 0; i < width - 1; i++) {
+        const a = j * width + i;
+        const b = a + 1;
+        const c = (j + 1) * width + i;
+        const d = c + 1;
+        indices.push(a, b, d, d, c, a);
+      }
+    }
+    return { positions, indices: new Uint32Array(indices), width, height };
+  }, [rows, cols]);
+
+  useEffect(() => {
+    if (!spectrogram || !geometryRef.current) return;
+    const geo = geometryRef.current;
+    const pos = geo.attributes.position.array;
+    const { width, height } = base;
+    for (let j = 0; j < height; j++) {
+      const row = spectrogram[Math.min(j, spectrogram.length - 1)] || [];
+      for (let i = 0; i < width; i++) {
+        const idx = (j * width + i) * 3 + 1;
+        pos[idx] = (row[Math.min(i, row.length - 1)] || 0) * maxHeight;
+      }
+    }
+    geo.attributes.position.needsUpdate = true;
+    if (geo.computeVertexNormals) geo.computeVertexNormals();
+  }, [spectrogram, base, maxHeight]);
+
+  useFrame(() => {
+    if (!meshRef.current) return;
+    meshRef.current.rotation.y += 0.002;
+    if (animate) meshRef.current.rotation.x = Math.sin(Date.now() * 0.001) * 0.1;
+  });
+
+  return (
+    <mesh ref={meshRef}>
+      <bufferGeometry ref={geometryRef}>
+        <bufferAttribute attachObject={['attributes', 'position']} count={base.positions.length / 3} array={base.positions} itemSize={3} />
+        <bufferAttribute attachObject={['index']} count={base.indices.length} array={base.indices} itemSize={1} />
+      </bufferGeometry>
+      <meshStandardMaterial color={'#44aa88'} wireframe={false} />
+    </mesh>
+  );
+}
+
+const rootEl = document.getElementById('root');
+if (rootEl) {
+  const root = createRoot(rootEl);
+  root.render(<App />);
+}
